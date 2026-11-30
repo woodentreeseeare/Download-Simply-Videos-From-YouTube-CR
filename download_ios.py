@@ -71,14 +71,23 @@ def read_clipboard() -> str:
 
 
 def has_ffmpeg() -> bool:
-    return shutil.which("ffmpeg") is not None
+    """True if ffmpeg can be run. a-Shell's ffmpeg is a built-in command, so
+    shutil.which() may miss it; ask yt-dlp's own check as well."""
+    if shutil.which("ffmpeg"):
+        return True
+    try:
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+        return bool(FFmpegPostProcessor(None).available)
+    except Exception:
+        return False
 
 
 def build_format(audio_only: bool, max_res: Optional[int], ffmpeg: bool) -> str:
     """Format selector that prefers iPhone-playable codecs."""
     if audio_only:
-        # m4a (AAC) plays natively on iOS and needs no conversion.
-        return "bestaudio[ext=m4a]/bestaudio/best"
+        # Prefer an audio-only stream. If the site only offers combined files,
+        # fall back to the smallest video; the audio is extracted afterwards.
+        return "bestaudio[ext=m4a]/bestaudio/worst[acodec!=none]/best"
 
     h = f"[height<={max_res}]" if max_res else ""
     if not ffmpeg:
@@ -105,8 +114,6 @@ def build_options(output_path: str, audio_only: bool, mp3: bool,
         "concurrent_fragment_downloads": 1,
         "noprogress": False,
         "progress_with_newline": False,
-        # Keep names short; iOS paths can get long with playlist folders.
-        "trim_file_name": 120,
         # Same as download.py: lets yt-dlp fetch YouTube's challenge solver.
         # Only has an effect if a JavaScript runtime is available.
         "remote_components": ["ejs:github"],
@@ -114,21 +121,25 @@ def build_options(output_path: str, audio_only: bool, mp3: bool,
             "default": os.path.join(output_path, "%(title).100B [%(id)s].%(ext)s"),
             "pl_video": os.path.join(
                 output_path, "%(playlist_title)s",
-                "%(playlist_index)03d - %(title)s [%(id)s].%(ext)s"),
+                "%(playlist_index)03d - %(title).100B [%(id)s].%(ext)s"),
         },
         "postprocessors": [],
     }
 
-    if audio_only and mp3:
+    if audio_only:
         if ffmpeg:
+            # Always extract: turns a combined video into audio, converts to MP3,
+            # and is a fast copy when the stream is already AAC (m4a).
             opts["postprocessors"].append({
                 "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
+                "preferredcodec": "mp3" if mp3 else "m4a",
                 "preferredquality": "192",
             })
         else:
-            print("⚠️  ffmpeg not found, saving audio as M4A instead of MP3.")
-    elif not audio_only and ffmpeg:
+            # Without ffmpeg, only a real audio-only stream can be saved.
+            opts["format"] = "bestaudio[ext=m4a]/bestaudio"
+            print("⚠️  ffmpeg not found: saving the audio stream as-is (no MP3 conversion).")
+    elif ffmpeg:
         opts["merge_output_format"] = "mp4"
 
     return opts
@@ -226,6 +237,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "1"))
 
     ffmpeg = has_ffmpeg()
+    mode = ("Audio (MP3)" if args.mp3 else "Audio (M4A)") if audio_only else \
+        (f"Video (max {max_res}p)" if max_res else "Video (best)")
+    print(f"\n🎛️  Mode: {mode}   ffmpeg: {'found' if ffmpeg else 'NOT found'}")
     if not ffmpeg and not audio_only:
         print("⚠️  ffmpeg not found: only pre-merged files can be saved (usually 360p).")
 
