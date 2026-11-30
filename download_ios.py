@@ -166,9 +166,14 @@ def download_one(url: str, opts: dict) -> dict:
                 return {"url": url, "ok": False, "count": 0,
                         "msg": "Could not read video info (private, removed, or blocked)."}
             if info.get("_type") == "playlist":
-                n = sum(1 for e in info.get("entries") or [] if e)
-                return {"url": url, "ok": n > 0, "count": n,
-                        "msg": f"Playlist/channel '{info.get('title', '?')}': {n} item(s)"}
+                entries = list(info.get("entries") or [])
+                n = sum(1 for e in entries if e)
+                skipped = len(entries) - n
+                msg = f"Playlist/channel '{info.get('title', '?')}': {n} of {len(entries)} item(s) downloaded"
+                if skipped:
+                    msg += (f"\n   ⚠️  {skipped} item(s) unavailable (see ERROR lines above; "
+                            "often private, region-locked, or not free to stream)")
+                return {"url": url, "ok": n > 0, "count": n, "skipped": skipped, "msg": msg}
             return {"url": url, "ok": True, "count": 1,
                     "msg": f"'{info.get('title', '?')}' ({describe(info)})"}
         except Exception as error:  # network hiccups are common on mobile
@@ -259,7 +264,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ok = sum(r["count"] for r in results if r["ok"])
     failed = [r for r in results if not r["ok"]]
     print("\n" + "=" * 40)
-    print(f"✅ Downloaded: {ok}   ❌ Failed URLs: {len(failed)}")
+    skipped = sum(r.get("skipped", 0) for r in results)
+    print(f"✅ Downloaded: {ok}   ⚠️  Skipped items: {skipped}   ❌ Failed URLs: {len(failed)}")
     for r in failed:
         print(f"   • {r['url']}\n     {r['msg']}")
     if ok:
