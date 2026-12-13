@@ -156,13 +156,24 @@ def describe(info: dict) -> str:
     return ", ".join(parts)
 
 
-def saved_ok(info: Optional[dict]) -> bool:
-    """True only if yt-dlp actually wrote a file. After a failed download (e.g.
-    HTTP 403) yt-dlp still returns the video's details, but with no file path."""
+AUDIO_EXTS = {".m4a", ".mp3", ".aac", ".opus", ".ogg", ".oga", ".flac", ".wav"}
+
+
+def saved_files(info: Optional[dict]) -> List[str]:
+    """Files yt-dlp actually wrote. After a failed download (e.g. HTTP 403)
+    yt-dlp still returns the video's details, but with no file path."""
     if not info:
-        return False
-    return any(r.get("filepath") and os.path.exists(r["filepath"])
-               for r in info.get("requested_downloads") or [])
+        return []
+    return [r["filepath"] for r in info.get("requested_downloads") or []
+            if r.get("filepath") and os.path.exists(r["filepath"])]
+
+
+def saved_ok(info: Optional[dict]) -> bool:
+    return bool(saved_files(info))
+
+
+def not_audio(paths: List[str]) -> List[str]:
+    return [p for p in paths if os.path.splitext(p)[1].lower() not in AUDIO_EXTS]
 
 
 def is_youtube(url: str) -> bool:
@@ -178,7 +189,7 @@ def hls_fallback(opts: dict, audio_only: bool) -> dict:
     return alt
 
 
-def run_once(url: str, opts: dict) -> dict:
+def run_once(url: str, opts: dict, audio_only: bool = False) -> dict:
     with YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
     if info is None:
@@ -188,27 +199,36 @@ def run_once(url: str, opts: dict) -> dict:
         entries = list(info.get("entries") or [])
         n = sum(1 for e in entries if saved_ok(e))
         skipped = len(entries) - n
+        wrong = [p for e in entries for p in not_audio(saved_files(e))] if audio_only else []
         msg = f"Playlist/channel '{info.get('title', '?')}': {n} of {len(entries)} item(s) downloaded"
         if skipped:
             msg += (f"\n   ⚠️  {skipped} item(s) not saved (see ERROR lines above; "
                     "e.g. HTTP 403, private, region-locked, or not free to stream)")
+        if wrong:
+            msg += (f"\n   ⚠️  {len(wrong)} item(s) saved as VIDEO: audio extraction failed "
+                    "(see ERROR/ffmpeg lines above)")
         return {"url": url, "ok": n > 0, "count": n, "skipped": skipped, "msg": msg}
     if not saved_ok(info):
         return {"url": url, "ok": False, "count": 0,
                 "msg": f"'{info.get('title', '?')}' was found but NOT saved (see ERROR above)."}
-    return {"url": url, "ok": True, "count": 1,
-            "msg": f"'{info.get('title', '?')}' ({describe(info)})"}
+    files = saved_files(info)
+    names = ", ".join(os.path.basename(p) for p in files)
+    msg = f"'{info.get('title', '?')}' (source: {describe(info)})\n   💾 Saved: {names}"
+    if audio_only and not_audio(files):
+        msg += ("\n   ⚠️  Saved as VIDEO: converting to audio failed "
+                "(see ERROR/ffmpeg lines above; please share them)")
+    return {"url": url, "ok": True, "count": 1, "msg": msg}
 
 
 def download_one(url: str, opts: dict, audio_only: bool = False) -> dict:
     last_error = None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            result = run_once(url, opts)
+            result = run_once(url, opts, audio_only)
             if not result["ok"] and is_youtube(url) and not result.get("count"):
                 print("🔁 Retrying with YouTube's HLS streams...")
                 try:
-                    retry = run_once(url, hls_fallback(opts, audio_only))
+                    retry = run_once(url, hls_fallback(opts, audio_only), audio_only)
                     if retry["ok"] or retry.get("count"):
                         return retry
                 except Exception:
