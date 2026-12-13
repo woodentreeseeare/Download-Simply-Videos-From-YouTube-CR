@@ -156,26 +156,66 @@ def describe(info: dict) -> str:
     return ", ".join(parts)
 
 
-def download_one(url: str, opts: dict) -> dict:
+def saved_ok(info: Optional[dict]) -> bool:
+    """True only if yt-dlp actually wrote a file. After a failed download (e.g.
+    HTTP 403) yt-dlp still returns the video's details, but with no file path."""
+    if not info:
+        return False
+    return any(r.get("filepath") and os.path.exists(r["filepath"])
+               for r in info.get("requested_downloads") or [])
+
+
+def is_youtube(url: str) -> bool:
+    return any(h in url.lower() for h in YOUTUBE_HOSTS)
+
+
+def hls_fallback(opts: dict, audio_only: bool) -> dict:
+    """Second try for YouTube: HLS (m3u8) streams, which some YouTube clients
+    serve without the JavaScript challenge that a-Shell cannot solve."""
+    alt = dict(opts)
+    alt["format"] = ("bestaudio[protocol^=m3u8]/worst[protocol^=m3u8]" if audio_only
+                     else "best[protocol^=m3u8][vcodec^=avc1]/best[protocol^=m3u8]")
+    return alt
+
+
+def run_once(url: str, opts: dict) -> dict:
+    with YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+    if info is None:
+        return {"url": url, "ok": False, "count": 0,
+                "msg": "Could not read video info (private, removed, or blocked)."}
+    if info.get("_type") == "playlist":
+        entries = list(info.get("entries") or [])
+        n = sum(1 for e in entries if saved_ok(e))
+        skipped = len(entries) - n
+        msg = f"Playlist/channel '{info.get('title', '?')}': {n} of {len(entries)} item(s) downloaded"
+        if skipped:
+            msg += (f"\n   ⚠️  {skipped} item(s) not saved (see ERROR lines above; "
+                    "e.g. HTTP 403, private, region-locked, or not free to stream)")
+        return {"url": url, "ok": n > 0, "count": n, "skipped": skipped, "msg": msg}
+    if not saved_ok(info):
+        return {"url": url, "ok": False, "count": 0,
+                "msg": f"'{info.get('title', '?')}' was found but NOT saved (see ERROR above)."}
+    return {"url": url, "ok": True, "count": 1,
+            "msg": f"'{info.get('title', '?')}' ({describe(info)})"}
+
+
+def download_one(url: str, opts: dict, audio_only: bool = False) -> dict:
     last_error = None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            with YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-            if info is None:
-                return {"url": url, "ok": False, "count": 0,
-                        "msg": "Could not read video info (private, removed, or blocked)."}
-            if info.get("_type") == "playlist":
-                entries = list(info.get("entries") or [])
-                n = sum(1 for e in entries if e)
-                skipped = len(entries) - n
-                msg = f"Playlist/channel '{info.get('title', '?')}': {n} of {len(entries)} item(s) downloaded"
-                if skipped:
-                    msg += (f"\n   ⚠️  {skipped} item(s) unavailable (see ERROR lines above; "
-                            "often private, region-locked, or not free to stream)")
-                return {"url": url, "ok": n > 0, "count": n, "skipped": skipped, "msg": msg}
-            return {"url": url, "ok": True, "count": 1,
-                    "msg": f"'{info.get('title', '?')}' ({describe(info)})"}
+            result = run_once(url, opts)
+            if not result["ok"] and is_youtube(url) and not result.get("count"):
+                print("🔁 Retrying with YouTube's HLS streams...")
+                try:
+                    retry = run_once(url, hls_fallback(opts, audio_only))
+                    if retry["ok"] or retry.get("count"):
+                        return retry
+                except Exception:
+                    pass  # no HLS streams offered; report the original failure
+                result["msg"] += ("\n   💡 YouTube blocked this download (likely needs a JavaScript "
+                                  "runtime, which a-Shell lacks). Try again later or update yt-dlp.")
+            return result
         except Exception as error:  # network hiccups are common on mobile
             last_error = error
             if attempt < MAX_RETRIES:
@@ -257,7 +297,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     results = []
     for i, url in enumerate(urls, 1):
         print(f"\n[{i}/{len(urls)}] {url}")
-        result = download_one(url, opts)
+        result = download_one(url, opts, audio_only)
         print(("✅ " if result["ok"] else "❌ ") + result["msg"])
         results.append(result)
 
