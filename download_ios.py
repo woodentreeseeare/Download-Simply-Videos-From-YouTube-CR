@@ -25,7 +25,7 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 try:
     from yt_dlp import YoutubeDL
@@ -104,7 +104,9 @@ def build_format(audio_only: bool, max_res: Optional[int], ffmpeg: bool) -> str:
 
 
 def build_options(output_path: str, audio_only: bool, mp3: bool,
-                  max_res: Optional[int], ffmpeg: bool) -> dict:
+                  max_res: Optional[int], ffmpeg: bool, plain_names: bool = False) -> dict:
+    # VLC can skip playlist entries whose names contain [ ], so --m3u drops the [id].
+    tag = "" if plain_names else " [%(id)s]"
     opts = {
         "format": build_format(audio_only, max_res, ffmpeg),
         "ignoreerrors": True,
@@ -117,14 +119,24 @@ def build_options(output_path: str, audio_only: bool, mp3: bool,
         # Same as download.py: lets yt-dlp fetch YouTube's challenge solver.
         # Only has an effect if a JavaScript runtime is available.
         "remote_components": ["ejs:github"],
+        # Playlist items go in a "<playlist name>/" folder with track numbers;
+        # single videos fall back to "." (the main folder).
         "outtmpl": {
-            "default": os.path.join(output_path, "%(title).100B [%(id)s].%(ext)s"),
-            "pl_video": os.path.join(
-                output_path, "%(playlist_title)s",
-                "%(playlist_index)03d - %(title).100B [%(id)s].%(ext)s"),
+            "default": os.path.join(
+                output_path, "%(playlist_title|.)s",
+                f"%(playlist_index&{{:03d}} - |)s%(title).100B{tag}.%(ext)s"),
         },
         "postprocessors": [],
     }
+
+    if plain_names:
+        # Titles like "Song [Official Video]" -> "Song (Official Video)" for VLC.
+        from yt_dlp.postprocessor.metadataparser import MetadataParserPP
+        rep = MetadataParserPP.Actions.REPLACE
+        opts["postprocessors"].append({
+            "key": "MetadataParser", "when": "pre_process",
+            "actions": [(rep, "title", r"\[", "("), (rep, "title", r"\]", ")")],
+        })
 
     if audio_only:
         if ffmpeg:
@@ -176,6 +188,37 @@ def not_audio(paths: List[str]) -> List[str]:
     return [p for p in paths if os.path.splitext(p)[1].lower() not in AUDIO_EXTS]
 
 
+def items_of(info: Optional[dict]) -> List[Tuple[str, str, Optional[float]]]:
+    """(file path, title, duration) for each file a download actually saved."""
+    if not info:
+        return []
+    return [(p, info.get("title") or os.path.basename(p), info.get("duration"))
+            for p in saved_files(info)]
+
+
+def write_m3u(items: List[Tuple[str, str, Optional[float]]], out_root: str) -> List[str]:
+    """Write one .m3u per folder, listing plain file names (same folder), in
+    download order. A YouTube playlist folder gets '<folder name>.m3u'; loose
+    files in the main folder get 'Downloads <date time>.m3u'."""
+    by_dir: Dict[str, list] = {}
+    for item in items:
+        by_dir.setdefault(os.path.dirname(os.path.normpath(item[0])), []).append(item)
+    written = []
+    stamp = time.strftime("%Y-%m-%d %H%M")
+    for folder, entries in by_dir.items():
+        same_as_root = os.path.abspath(folder) == os.path.abspath(out_root)
+        name = f"Downloads {stamp}.m3u" if same_as_root else f"{os.path.basename(folder)}.m3u"
+        name = name.replace("[", "(").replace("]", ")")
+        path = os.path.join(folder, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("#EXTM3U\n")
+            for file_path, title, duration in entries:
+                secs = int(duration) if duration else -1
+                fh.write(f"#EXTINF:{secs},{title}\n{os.path.basename(file_path)}\n")
+        written.append(path)
+    return written
+
+
 def is_youtube(url: str) -> bool:
     return any(h in url.lower() for h in YOUTUBE_HOSTS)
 
@@ -207,7 +250,8 @@ def run_once(url: str, opts: dict, audio_only: bool = False) -> dict:
         if wrong:
             msg += (f"\n   ⚠️  {len(wrong)} item(s) saved as VIDEO: audio extraction failed "
                     "(see ERROR/ffmpeg lines above)")
-        return {"url": url, "ok": n > 0, "count": n, "skipped": skipped, "msg": msg}
+        items = [it for e in entries for it in items_of(e)]
+        return {"url": url, "ok": n > 0, "count": n, "skipped": skipped, "msg": msg, "items": items}
     if not saved_ok(info):
         return {"url": url, "ok": False, "count": 0,
                 "msg": f"'{info.get('title', '?')}' was found but NOT saved (see ERROR above)."}
@@ -217,7 +261,7 @@ def run_once(url: str, opts: dict, audio_only: bool = False) -> dict:
     if audio_only and not_audio(files):
         msg += ("\n   ⚠️  Saved as VIDEO: converting to audio failed "
                 "(see ERROR/ffmpeg lines above; please share them)")
-    return {"url": url, "ok": True, "count": 1, "msg": msg}
+    return {"url": url, "ok": True, "count": 1, "msg": msg, "items": items_of(info)}
 
 
 def download_one(url: str, opts: dict, audio_only: bool = False) -> dict:
@@ -273,6 +317,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--res", type=int, choices=[1080, 720, 480, 360], help="max video height")
     parser.add_argument("--out", default=DEFAULT_OUTPUT, help=f"output folder (default: {DEFAULT_OUTPUT})")
     parser.add_argument("--list-formats", action="store_true", help="show available formats and exit")
+    parser.add_argument("--m3u", action="store_true",
+                        help="also write an .m3u playlist (for VLC) next to the files")
     parser.add_argument("--ask", action="store_true",
                         help="ask video/audio + quality even when URLs are given (for Shortcuts)")
     args = parser.parse_args(argv)
@@ -301,6 +347,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "Max quality: 1. Best (≤1080p H.264)  2. 1080p  3. 720p  4. 480p  5. 360p\nChoose [1]: ",
                 "1"))
 
+    if interactive and not args.m3u:
+        args.m3u = ask("Also make a VLC playlist (.m3u)? [y/N]: ", "n").lower().startswith("y")
+
     ffmpeg = has_ffmpeg()
     mode = ("Audio (MP3)" if args.mp3 else "Audio (M4A)") if audio_only else \
         (f"Video (max {max_res}p)" if max_res else "Video (best)")
@@ -309,7 +358,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("⚠️  ffmpeg not found: only pre-merged files can be saved (usually 360p).")
 
     os.makedirs(args.out, exist_ok=True)
-    opts = build_options(args.out, audio_only, args.mp3, max_res, ffmpeg)
+    opts = build_options(args.out, audio_only, args.mp3, max_res, ffmpeg, plain_names=args.m3u)
 
     print(f"\n📁 Saving to: {args.out}")
     print(f"🎬 {len(urls)} URL(s), one at a time\n" + "-" * 40)
@@ -328,6 +377,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"✅ Downloaded: {ok}   ⚠️  Skipped items: {skipped}   ❌ Failed URLs: {len(failed)}")
     for r in failed:
         print(f"   • {r['url']}\n     {r['msg']}")
+    if args.m3u:
+        all_items = [it for r in results if r["ok"] for it in r.get("items", [])]
+        for path in write_m3u(all_items, args.out):
+            print(f"🎶 Playlist: {os.path.relpath(path, args.out)}")
+        if all_items:
+            print("   Move the .m3u together with its files into VLC (same folder).")
     if ok:
         print("📂 Open the Files app → On My iPhone → a-Shell → YouTube")
     return 0 if not failed else 2

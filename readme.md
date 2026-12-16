@@ -219,7 +219,7 @@ downloads/
    ```
    It offers the copied link, asks video or audio, and saves to **Files → On My iPhone → a-Shell → YouTube**.
 
-Options (handy from Apple Shortcuts): `python3 download_ios.py [--audio | --mp3] [--res 720] URL`
+Options (handy from Apple Shortcuts): `python3 download_ios.py [--audio | --mp3] [--res 720] [--m3u] URL`. `--m3u` also writes a VLC playlist (`.m3u`) next to the files; move the playlist and its files into VLC together.
 
 **One-tap start with Apple Shortcuts** (Share button in YouTube/Safari, or a Home Screen icon):
 
