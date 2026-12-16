@@ -33,6 +33,7 @@ except ImportError:
     print("❌ yt-dlp is not installed. In a-Shell run:  pip install -U yt-dlp")
     sys.exit(1)
 
+VERSION = "2026-12-16b"
 MAX_RETRIES = 3
 RETRY_DELAY = 2
 DEFAULT_OUTPUT = os.path.join(os.path.expanduser("~"), "Documents", "YouTube")
@@ -323,6 +324,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="ask video/audio + quality even when URLs are given (for Shortcuts)")
     args = parser.parse_args(argv)
 
+    print(f"📥 download_ios.py version {VERSION}  ({os.path.abspath(__file__)})")
     interactive = not args.urls or args.ask
     urls = parse_urls(" ".join(args.urls)) if args.urls else interactive_urls()
     if not urls and args.urls and args.ask:
